@@ -1,82 +1,58 @@
-/* Solar panel tracker (scan-and-hold)
- Arduino Nano, SG90 servo on D3, solar panel 10k/10k divider on A5
- The panel itself is the light sensor: sweep, find the brightest angle, point there.
-*/
-
 #include <Servo.h>
 
-Servo servo;                    // create servo object to control the panel's servo
+Servo servo;
 
-int panelPin = A5;              // solar panel divider midpoint connects to analog pin A5
-int servoPin = 3;               // servo signal wire (orange) connects to digital pin D3
+const int panelPin = A5;   // solar panel divider
+const int servoPin = 3;    // servo signal
 
-int minAngle = 20;              // west limit of the sweep (degrees)
-int maxAngle = 150;             // east limit of the sweep (degrees)
-int stepSize = 2;               // degrees moved between each measurement
-
-float darkThreshold = 0.20;     // below this panel voltage (V) we treat it as night
-float loadResistance = 220.0;   // R_L across the panel (ohms), used for power
-
-int servoposition = 90;         // current servo angle, starts at 90 (pointing straight up)
-
-unsigned long holdTime = 5000;  // ms to stay at the best angle before scanning again
-
-// Reads the panel voltage in volts.
-// Averages 10 readings to smooth out noise, then undoes the /2 divider.
-float readPanelVoltage() {
+// Average 20 readings to reduce noise. Returns 0-1023.
+int readPanel() {
   long total = 0;
-  for (int i = 0; i < 10; i++) {
-    total += analogRead(panelPin);   // 0-1023 reading at A5
+  for (int i = 0; i < 20; i++) {
+    total += analogRead(panelPin);
     delay(2);
   }
-  float adc = total / 10.0;          // average reading
-  return adc * 5.0 / 1023.0 * 2.0;   // convert to volts, x2 for the 10k/10k divider
+  return total / 20;
 }
 
 void setup() {
-  Serial.begin(9600);                // open serial so you can watch readings
-  servo.attach(servoPin);            // attaches the servo on D3 to the servo object
-  servo.write(servoposition);        // move the panel to the starting position
-  delay(500);                        // give the servo time to get there
-}
+  Serial.begin(9600);
+  Serial.println("start");
 
-void loop() {
-  float bestVoltage = 0;             // highest panel voltage found during this sweep
-  int bestAngle = servoposition;     // angle where that voltage happened
+  servo.attach(servoPin);
 
-  // Sweep from west limit to east limit, measuring the panel at each step
-  for (servoposition = minAngle; servoposition <= maxAngle; servoposition += stepSize) {
-    servo.write(servoposition);      // tell servo to go to this angle
-    delay(40);                       // wait for the servo to settle before measuring
+  int bestAngle = 90;
+  int bestReading = -1;
 
-    float v = readPanelVoltage();    // measure the panel at this angle
-    if (v > bestVoltage) {           // brighter than anything seen so far?
-      bestVoltage = v;               // remember the voltage
-      bestAngle = servoposition;     // and the angle it happened at
+  // Scan from 20 to 150 degrees in 5-degree steps
+  for (int angle = 20; angle <= 150; angle += 5) {
+    servo.write(angle);
+    delay(300);                  // wait for the servo to stop moving
+
+    int reading = readPanel();
+    Serial.print(angle);
+    Serial.print(" deg: ");
+    Serial.println(reading);
+
+    if (reading > bestReading) {
+      bestReading = reading;
+      bestAngle = angle;
     }
   }
 
-  // Night / darkness check: if even the best angle is dark,
-  // park the panel facing east so it's ready for sunrise
-  if (bestVoltage < darkThreshold) {
-    bestAngle = maxAngle;
-  }
+  // Go to the best angle, then stop driving the servo
+  servo.write(bestAngle);
+  delay(500);
+  servo.detach();                // no more pulses = no jitter
 
-  servoposition = bestAngle;         // move to the brightest angle
-  servo.write(servoposition);
-  delay(300);                        // let it settle before the live reading
+  Serial.print("best angle: ");
+  Serial.print(bestAngle);
+  Serial.print("  reading: ");
+  Serial.println(bestReading);
+}
 
-  // Report what the panel is producing at its chosen angle
-  float v = readPanelVoltage();
-  float powerMW = v * v / loadResistance * 1000.0;   // P = V^2 / R_L, in milliwatts
-
-  Serial.print("angle: ");
-  Serial.print(servoposition);
-  Serial.print("  V_PV: ");
-  Serial.print(v, 2);
-  Serial.print(" V  P: ");
-  Serial.print(powerMW, 1);
-  Serial.println(" mW");
-
-  delay(holdTime);                   // hold this position before the next sweep
+void loop() {
+  // Just keep printing the reading so you can watch it
+  Serial.println(readPanel());
+  delay(500);
 }
