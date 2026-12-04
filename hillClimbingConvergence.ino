@@ -1,161 +1,147 @@
-/* Solar panel tracker: hill climb, converge, hold
+/* Solar panel hill climber with convergence
  Arduino Nano, SG90 servo on D3, solar panel 10k/10k divider on A5
- SEARCHING: hill climb with a deadband until no direction improves.
- HOLDING:   servo detached (no power to move), panel monitored.
-            Re-search if power drops or a timer runs out.
+ Climbs smoothly toward more power. After overshooting the peak on both
+ sides, it glides to the best angle and holds still. If the light moves
+ and the power drops, it starts climbing again.
 */
 
 #include <Servo.h>
 
-Servo servo;                          // create servo object to control the panel's servo
+Servo servo;                    // create servo object to control the panel's servo
 
-const int panelPin = A5;              // solar panel divider midpoint connects to A5
-const int servoPin = 3;               // servo signal wire (orange) connects to D3
+const int panelPin = A5;        // solar panel divider midpoint connects to A5
+const int servoPin = 3;         // servo signal wire (orange) connects to D3
 
-// --- servo limits and movement ---
-const int minAngle = 20;              // west limit (degrees)
-const int maxAngle = 150;             // east limit (degrees)
-const int stepSize = 3;               // degrees per hill-climbing step (adjust this)
-const int settleTime = 200;           // ms to wait after a move before measuring
+const int minAngle = 20;        // west limit (degrees)
+const int maxAngle = 150;       // east limit (degrees)
+const int stepSize = 5;         // degrees moved per step (adjust this)
+const int glideDelay = 20;      // ms per degree while gliding (bigger = slower, smoother)
+const int dropThreshold = 5;    // while holding, resume climbing if the reading falls
+                                // this many counts below the held reading (adjust this)
 
-// --- decision thresholds ---
-const int deadband = 3;               // a step must improve the reading by MORE than this
-                                      // (ADC counts) to count as better; filters out noise
-const float dropFraction = 0.15;      // while holding, re-search if reading falls 15%
-                                      // below the best reading at this position
-const int minDrop = 5;                // ...and by at least this many counts (ignores noise
-                                      // when readings are small)
+int servoPos = 90;              // where the servo physically is right now
+int angle = 90;                 // current target angle, start pointing straight up
+int direction = 1;              // +1 = step east, -1 = step west
+int lastReading = 0;            // panel reading from the previous step
 
-// --- timing ---
-const unsigned long checkInterval = 1000;   // ms between readings while holding
-const unsigned long recheckTime = 60000;    // ms before a forced re-search, even with no drop
-
-// --- state ---
-enum State { SEARCHING, HOLDING };
-State state = SEARCHING;              // start by searching for the peak
-
-int angle = 90;                       // current servo angle, start pointing straight up
-int direction = 1;                    // +1 = try east, -1 = try west
-int currentReading = 0;               // reading at the current angle
-int failCount = 0;                    // directions tried in a row with no improvement
-int heldReading = 0;                  // best reading seen while holding
-unsigned long holdStart = 0;          // when we started holding (ms)
-unsigned long lastCheck = 0;          // when we last read the panel while holding (ms)
+int reversals = 0;              // times we've turned around since climbing started
+int bestAngle = 90;             // angle with the highest reading this climb
+int bestReading = 0;            // that highest reading
+bool holding = false;           // true = parked at the peak, false = climbing
+int heldReading = 0;            // reading at the parked position
 
 // Reads the panel and returns the average ADC value (0-1023).
 // With a fixed R_L, higher voltage means higher power.
 int readPanel() {
   long total = 0;
-  for (int i = 0; i < 20; i++) {      // average 20 readings to reduce noise
+  for (int i = 0; i < 20; i++) {   // average 20 readings to reduce noise
     total += analogRead(panelPin);
     delay(2);
   }
   return total / 20;
 }
 
-// Moves the servo to an angle, waits for it to settle, and returns the reading there.
-int measureAt(int a) {
-  servo.write(a);
-  delay(settleTime);
-  return readPanel();
+// Glides the servo from where it is to the target, 1 degree at a time.
+void moveSmooth(int target) {
+  while (servoPos < target) {      // moving east
+    servoPos++;
+    servo.write(servoPos);
+    delay(glideDelay);
+  }
+  while (servoPos > target) {      // moving west
+    servoPos--;
+    servo.write(servoPos);
+    delay(glideDelay);
+  }
 }
 
-// Switches from HOLDING back to SEARCHING.
-void startSearch() {
-  servo.write(angle);                 // set the pulse to the current angle first,
-  servo.attach(servoPin);             // then re-attach, so the servo doesn't jump
-  delay(settleTime);
-  currentReading = readPanel();       // fresh reading to compare against
-  failCount = 0;
-  state = SEARCHING;
-  Serial.println("--- searching ---");
-}
-
-// Switches from SEARCHING to HOLDING.
-void startHold() {
-  servo.detach();                     // stop driving the servo: no jitter, less power
-  heldReading = currentReading;
-  holdStart = millis();
-  lastCheck = millis();
-  state = HOLDING;
-  Serial.print("--- holding at ");
-  Serial.print(angle);
-  Serial.print(" deg, reading ");
-  Serial.print(heldReading);
-  Serial.println(" ---");
+// Resets the climb bookkeeping, starting from the current angle and reading.
+void startClimb(int reading) {
+  reversals = 0;
+  bestAngle = angle;
+  bestReading = reading;
+  lastReading = reading;
 }
 
 void setup() {
   Serial.begin(9600);
-  Serial.println("start");            // if this repeats, the Nano is resetting
-  servo.write(angle);
+  Serial.println("start");         // if this repeats, the Nano is resetting
+  servo.write(servoPos);           // set the starting angle before attaching
   servo.attach(servoPin);
-  delay(500);                         // let the servo reach the starting angle
-  currentReading = readPanel();
+  delay(500);
+  startClimb(readPanel());         // first reading to compare against
 }
 
 void loop() {
-  if (state == SEARCHING) {
-    // Try one step in the current direction
-    int next = constrain(angle + direction * stepSize, minAngle, maxAngle);
-
-    if (next != angle) {
-      int reading = measureAt(next);
-
-      Serial.print("try ");
-      Serial.print(next);
-      Serial.print(" deg: ");
-      Serial.print(reading);
-
-      if (reading > currentReading + deadband) {
-        // Clearly better: accept the step and keep going this way
-        angle = next;
-        currentReading = reading;
-        failCount = 0;
-        Serial.println("  -> better, keep going");
-        return;
-      }
-
-      // Not clearly better: go back to where we were
-      servo.write(angle);
-      delay(settleTime);
-      Serial.println("  -> not better, back up");
-    }
-
-    // This direction failed (or we hit a limit): try the other way
-    direction = -direction;
-    failCount++;
-
-    // Both directions failed: we're at the peak
-    if (failCount >= 2) {
-      startHold();
-    }
-  }
-
-  else if (state == HOLDING) {
-    // Only check the panel once per checkInterval; otherwise do nothing
-    if (millis() - lastCheck < checkInterval) return;
-    lastCheck = millis();
-
+  // ---------- HOLDING: parked at the peak, just watching the panel ----------
+  if (holding) {
     int reading = readPanel();
-    Serial.print("holding, reading: ");
-    Serial.println(reading);
 
     // Light got stronger here: raise the bar we compare against
     if (reading > heldReading) {
       heldReading = reading;
     }
 
-    // Trigger 1: power dropped clearly below the best reading here
-    int drop = heldReading - reading;
-    bool powerDropped = (drop > heldReading * dropFraction) && (drop > minDrop);
-
-    // Trigger 2: enough time has passed, so check for a better spot anyway
-    bool timeUp = (millis() - holdStart > recheckTime);
-
-    if (powerDropped || timeUp) {
-      Serial.println(powerDropped ? "power dropped" : "recheck timer");
-      startSearch();
+    // Power dropped clearly: the light moved, so start climbing again
+    if (heldReading - reading > dropThreshold) {
+      Serial.println("light moved, climbing");
+      servo.write(servoPos);       // set the pulse to where the servo is,
+      servo.attach(servoPin);      // then re-attach so it doesn't jump
+      holding = false;
+      startClimb(reading);
     }
+
+    delay(200);                    // check about 5 times a second
+    return;
+  }
+
+  // ---------- CLIMBING: same hill climb as before ----------
+  int next = constrain(angle + direction * stepSize, minAngle, maxAngle);
+
+  // Hit a limit: turn around (this counts as a reversal)
+  if (next == angle) {
+    direction = -direction;
+    reversals++;
+  } else {
+    angle = next;
+    moveSmooth(angle);             // glide to the new angle
+
+    int reading = readPanel();     // measure at the new angle
+
+    // Remember the best spot seen during this climb
+    if (reading > bestReading) {
+      bestReading = reading;
+      bestAngle = angle;
+    }
+
+    // Worse (or equal) than before: we went past the peak, so turn around
+    if (reading <= lastReading) {
+      direction = -direction;
+      reversals++;
+    }
+    lastReading = reading;
+
+    Serial.print("angle: ");
+    Serial.print(angle);
+    Serial.print("  reading: ");
+    Serial.print(reading);
+    Serial.print("  dir: ");
+    Serial.println(direction);
+  }
+
+  // Overshot the peak on both sides: glide to the best angle and park
+  if (reversals >= 2) {
+    angle = bestAngle;
+    moveSmooth(angle);
+    delay(200);                    // let it settle
+    heldReading = readPanel();
+    servo.detach();                // release the servo: no buzzing while parked
+    holding = true;
+
+    Serial.print("peak at ");
+    Serial.print(angle);
+    Serial.print(" deg, reading ");
+    Serial.print(heldReading);
+    Serial.println(" -- holding");
   }
 }
